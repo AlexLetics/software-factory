@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Echte Datenbank (Supabase) im Factory-Job.
+#
+#   factory-db start            Datenbank-Modus beim Runner anmelden, warten, Supabase starten
+#   factory-db stop             Supabase stoppen und den Datenbank-Modus freigeben
+#   factory-db status           Zeigt `supabase status`
+#   factory-db run -- <befehl>  start, Befehl ausführen, stop (auch bei Fehlern)
+#
+# Datenbank-Modus: Solange ein Job ihn hält, startet der Runner keine neuen Läufe, wartet, bis
+# alle anderen Läufe fertig sind, und gibt diesem Container mehr Speicher. So laufen nie zwei
+# Supabase-Stacks gleichzeitig. Danach arbeitet die Factory wieder mit maxParallel Läufen.
+set -uo pipefail
+
+WORKDIR="${FACTORY_WORK:-/work}"
+REQ="$WORKDIR/db.request"
+GRANT="$WORKDIR/db.granted"
+WAIT_MIN="${FACTORY_DB_WAIT_MINUTES:-120}"
+# Dienste, die kein Test braucht (spart Speicher und Startzeit)
+EXCLUDE="${FACTORY_DB_EXCLUDE:-studio,postgres-meta,imgproxy,mailpit}"
+
+say() { echo "[factory-db] $*" >&2; }
+
+repo_root() {
+  local root
+  root=$(git rev-parse --show-toplevel 2>/dev/null) || root="$WORKDIR/repo"
+  if [ ! -f "$root/supabase/config.toml" ]; then
+    say "Keine supabase/config.toml in $root gefunden."; return 1
+  fi
+  echo "$root"
+}
+
+start() {
+  if [ "${FACTORY_DB:-}" != "1" ]; then
+    say "Der Datenbank-Modus ist auf diesem Factory-Server nicht eingerichtet (config.json → db)."; return 3
+  fi
+  local root; root=$(repo_root) || return 1
+  if [ ! -f "$GRANT" ]; then
+    printf '{"at":"%s"}\n' "$(date -u +%FT%TZ)" > "$REQ"
+    say "Datenbank-Modus angefordert. Warte, bis die anderen Läufe fertig sind (höchstens $WAIT_MIN Minuten) …"
+    local waited=0
+    while [ ! -f "$GRANT" ]; do
+      if [ $waited -ge $((WAIT_MIN * 60)) ]; then
+        rm -f "$REQ"; say "Kein Datenbank-Platz nach $WAIT_MIN Minuten. Abgebrochen."; return 4
+      fi
+      sleep 15; waited=$((waited + 15))
+    done
+    say "Datenbank-Modus erteilt nach $((waited / 60)) Minuten."
+  fi
+  sudo -n /usr/local/sbin/factory-dockerd || { say "Docker im Job ließ sich nicht starten."; return 5; }
+  cd "$root" || return 1
+  say "Starte Supabase (ohne: $EXCLUDE) …"
+  supabase start -x "$EXCLUDE" || { say "supabase start fehlgeschlagen."; return 6; }
+}
+
+stop() {
+  local root
+  if root=$(repo_root 2>/dev/null) && docker info >/dev/null 2>&1; then
+    (cd "$root" && supabase stop --no-backup) || true
+  fi
+  rm -f "$REQ" "$GRANT"
+  say "Datenbank-Modus freigegeben."
+}
+
+case "${1:-}" in
+  start) start ;;
+  stop) stop ;;
+  status) cd "$(repo_root)" && supabase status ;;
+  run)
+    shift; [ "${1:-}" = "--" ] && shift
+    [ $# -gt 0 ] || { say "Aufruf: factory-db run -- <befehl>"; exit 2; }
+    start || { code=$?; stop; exit $code; }
+    "$@"; code=$?
+    stop
+    exit $code
+    ;;
+  *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

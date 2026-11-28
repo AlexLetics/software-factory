@@ -32,6 +32,10 @@ export type Config = {
   improve?: { everyDays?: number };
   /** Vorschau pro PR mit Passwortschutz (Nutzer "factory"). Mit domain über HTTPS, sonst http://<host>:<4000+slot> */
   preview?: { host: string; domain?: string; password: string; max?: number; memory?: string };
+  /** Echte Datenbank im Job: Agent-Container laufen mit dieser Laufzeit (Sysbox, eigenes Docker im Container).
+   *  Braucht ein Job die Datenbank (`factory-db start`), startet die Factory keine neuen Läufe, wartet bis die
+   *  anderen fertig sind und gibt ihm `memory`. Ohne Eintrag: aus. */
+  db?: { runtime?: string; memory?: string };
 };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
@@ -376,6 +380,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
     "run", "-d", "--name", name,
     "--label", "software-factory=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issue.number}`, "--label", `sf.phase=${phase}`, "--label", `sf.mode=${mode}`,
     ...agentLimits(cfg),
+    ...(cfg.db ? ["--runtime", cfg.db.runtime ?? "sysbox-runc", "-e", "FACTORY_DB=1"] : []),
     "-e", `REPO=${repo}`, "-e", `ISSUE=${issue.number}`, "-e", `BRANCH=factory/${issue.number}`,
     "-e", `MODEL=${cfg.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`,
     "-e", "GH_TOKEN", "-e", authVar, // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
@@ -638,6 +643,57 @@ async function maybeImprove(cfg: Config, freeSlots: number) {
   log("improve:started", { repo: cfg.factoryRepo });
 }
 
+// ---------- Datenbank-Modus (höchstens ein Job mit eigenem Supabase) ----------
+// Der Job legt mit `factory-db start` /work/db.request an. Der Runner merkt sich, seit wann (eigene Uhr, nicht
+// die Angabe aus dem Job), blockiert neue Läufe und erteilt den Modus dem ältesten Anfrager, sobald kein anderer
+// Lauf mehr arbeitet (andere Anfrager warten nur). Erteilt heißt: mehr Speicher und /work/db.granted.
+// Wartezeit zählt nicht gegen das Zeitlimit des Jobs.
+const dbSeen = new Map<string, { since: number; granted?: number }>();
+export const dbWaitMinutes = (name: string, now = Date.now()) => {
+  const s = dbSeen.get(name);
+  return s ? ((s.granted ?? now) - s.since) / 60000 : 0;
+};
+
+/** Nächster Inhaber des Datenbank-Modus, oder null. Reine Entscheidung, für Tests exportiert. */
+export function dbNext(running: string[], wanting: { name: string; since: number; granted?: number }[], improving: boolean): string | null {
+  if (wanting.length === 0 || wanting.some((w) => w.granted)) return null;
+  const busy = running.filter((n) => !wanting.some((w) => w.name === n));
+  if (busy.length > 0 || improving) return null;
+  return [...wanting].sort((a, b) => a.since - b.since)[0].name;
+}
+
+async function syncDb(cfg: Config, running: Container[], improving: boolean): Promise<boolean> {
+  if (!cfg.db) return false;
+  const mem = cfg.db.memory ?? "6g";
+  for (const name of [...dbSeen.keys()]) if (!running.some((c) => c.name === name)) dbSeen.delete(name);
+  const wanting: { name: string; since: number; granted?: number }[] = [];
+  for (const c of running) {
+    const dir = jobDir(cfg, c.repo, c.issue);
+    const wants = readJobFile(join(dir, "db.request"), 1000) !== null;
+    const s = dbSeen.get(c.name);
+    if (!wants) {
+      if (s) {
+        dbSeen.delete(c.name);
+        rmSync(join(dir, "db.granted"), { force: true });
+        if (s.granted) await docker(["update", "--memory", cfg.containerMemory, "--memory-swap", cfg.containerMemory, c.name]).catch(() => {});
+        log("db:released", { repo: c.repo, issue: c.issue });
+      }
+      continue;
+    }
+    if (!s) { dbSeen.set(c.name, { since: Date.now() }); log("db:requested", { repo: c.repo, issue: c.issue }); }
+    wanting.push({ name: c.name, ...dbSeen.get(c.name)! });
+  }
+  const next = dbNext(running.map((c) => c.name), wanting, improving);
+  if (next) {
+    const c = running.find((r) => r.name === next)!;
+    await docker(["update", "--memory", mem, "--memory-swap", mem, c.name]);
+    writeJobFile(join(jobDir(cfg, c.repo, c.issue), "db.granted"), JSON.stringify({ at: new Date().toISOString(), memory: mem }) + "\n");
+    dbSeen.get(c.name)!.granted = Date.now();
+    log("db:granted", { repo: c.repo, issue: c.issue, memory: mem, waitedMinutes: Math.round(dbWaitMinutes(c.name)) });
+  }
+  return wanting.length > 0;
+}
+
 // ---------- Hauptschleife ----------
 
 /** Ein Lauf ging verloren (z. B. Server-Neustart): einmal automatisch neu starten, danach entscheidet der Mensch. */
@@ -751,7 +807,7 @@ async function tick(cfg: Config) {
   for (const c of containers) {
     try {
       if (!c.running) { await finish(cfg, c); continue; }
-      const minutes = (Date.now() - Date.parse(c.startedAt)) / 60000;
+      const minutes = (Date.now() - Date.parse(c.startedAt)) / 60000 - dbWaitMinutes(c.name);
       if (minutes > cfg.jobTimeoutMinutes) {
         log("job:timeout", { repo: c.repo, issue: c.issue, minutes: Math.round(minutes) });
         await docker(["kill", c.name]).catch(() => {});
@@ -764,7 +820,8 @@ async function tick(cfg: Config) {
   }
   containers = (await listContainers()).filter((c) => c.running);
   const improving = await improveRunning(cfg);
-  const slots = { free: cfg.maxParallel - containers.length - (improving ? 1 : 0) };
+  const dbBusy = await syncDb(cfg, containers, improving).catch((e) => { log("db:error", { error: String(e) }); return false; });
+  const slots = { free: dbBusy ? 0 : cfg.maxParallel - containers.length - (improving ? 1 : 0) };
 
   // Ein fehlerhaftes Repo darf die anderen nicht blockieren
   for (const repo of cfg.repos) {

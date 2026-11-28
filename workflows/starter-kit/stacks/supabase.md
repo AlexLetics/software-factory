@@ -13,7 +13,19 @@ Gilt, wenn `docs/stack.md` unter „Stack-Packs" `supabase` nennt.
 - Der Service-Role-Key gehört nie in Client-Code.
 
 ## Tests in der Factory
-- Kein echtes Supabase im Job. Supabase-Client in Tests mocken, Migrationen als Datei prüfen (Syntax, RLS vorhanden).
+- **Echtes Supabase im Job gibt es über `factory-db`** (Docker im Container per Sysbox). Es ist derselbe lokale
+  Stack wie beim Menschen (`supabase start` mit `supabase/config.toml` und allen Migrationen des Branches),
+  ohne Produktionsdaten und ohne echte Schlüssel. Auth-Hooks, Zeilenrechte gegen `anon`/`authenticated` und die
+  Löschkaskade von `auth.users` sind damit prüfbar und **müssen geprüft werden**, wenn die Änderung sie berührt.
+- Ablauf: `factory-db start` → Tests, die das lokale Supabase brauchen → `factory-db stop`. Oder in einem Schritt:
+  `factory-db run -- <befehl>`. Beim Start wartet der Job, bis die anderen Factory-Läufe fertig sind
+  (Datenbank-Modus: immer nur ein Job mit Datenbank, mit mehr Speicher). Die Wartezeit zählt nicht gegen das
+  Zeitlimit. Den Modus **so kurz wie möglich halten** und immer mit `factory-db stop` freigeben.
+- In `.factory/setup.json` gehören die Datenbanktests als **eigener Check** mit `factory-db run -- …`
+  (z. B. `"test-db": "factory-db run -- npm run test -w <paket>"`), damit `factory-verify` sie auf dem gepushten
+  Commit wirklich ausführt. Nicht mehr per Filter aus den Checks ausschließen.
+- Meldet `factory-db start` „nicht eingerichtet“ (Exit 3), läuft der Server ohne Datenbank-Modus: Dann wie bisher
+  Supabase-Client mocken, Migrationen als Datei prüfen und im PR deutlich vermerken, was ungeprüft blieb.
 - Im PR vermerken, welche Migrationen beim Merge angewendet werden müssen.
 
 ## Login

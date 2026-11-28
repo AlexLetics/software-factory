@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Startet den Docker-Daemon im Job-Container (nur mit Sysbox sinnvoll). Läuft per sudo als root.
+# Keine Argumente: Der Agent kann hierüber nichts anderes als dockerd starten.
+set -euo pipefail
+if docker info >/dev/null 2>&1; then exit 0; fi
+if ! pgrep -x dockerd >/dev/null; then
+  nohup dockerd --log-level=warn > /var/log/dockerd.log 2>&1 &
+fi
+for _ in $(seq 1 60); do
+  if docker info >/dev/null 2>&1; then chgrp docker /var/run/docker.sock; exit 0; fi
+  sleep 1
+done
+echo "dockerd ist nicht gestartet. Ende von /var/log/dockerd.log:" >&2
+tail -n 20 /var/log/dockerd.log >&2
+exit 1

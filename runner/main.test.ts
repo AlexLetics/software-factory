@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, readJobFile, redact,
-  reworksSinceApproval, setFactoryLogin, writeJobFile, type Config,
+  reworksSinceApproval, setFactoryLogin, writeJobFile, dbNext, type Config,
 } from "./main.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-test-"));
@@ -227,4 +227,21 @@ test("Fehlerkommentar enthält keine Server-Dateien und keine Tokens", async () 
     startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode: 1 });
   const posted = calls.map((x) => x.stdin).join("\n");
   assert.ok(!posted.includes("GEHEIM"));
+});
+
+// ---------- Datenbank-Modus ----------
+
+test("dbNext erteilt erst, wenn kein anderer Lauf mehr arbeitet", () => {
+  assert.equal(dbNext(["a", "b"], [{ name: "a", since: 1 }], false), null);
+  assert.equal(dbNext(["a"], [{ name: "a", since: 1 }], false), "a");
+  assert.equal(dbNext(["a"], [{ name: "a", since: 1 }], true), null); // Verbesserungs-Lauf arbeitet noch
+});
+
+test("dbNext: wartende Anfrager blockieren sich nicht gegenseitig, der älteste kommt zuerst", () => {
+  assert.equal(dbNext(["a", "b"], [{ name: "b", since: 2 }, { name: "a", since: 1 }], false), "a");
+});
+
+test("dbNext: nie zwei Inhaber gleichzeitig", () => {
+  assert.equal(dbNext(["a", "b"], [{ name: "a", since: 1, granted: 5 }, { name: "b", since: 2 }], false), null);
+  assert.equal(dbNext([], [], false), null);
 });
