@@ -29,6 +29,33 @@ repo_root() {
   echo "$root"
 }
 
+# Werte für env(...) in config.toml, die im Job fehlen: Wegwerf-Testwerte, nie echte Schlüssel.
+# Liegen in $WORKDIR/db.env (für Tests, die denselben Wert brauchen, z. B. ein Hook-Secret) und gelten nur für diesen Lauf.
+test_env() {
+  local root="$1" envfile="$WORKDIR/db.env"
+  if [ ! -f "$envfile" ]; then
+    : > "$envfile"
+    local var val
+    for var in $(grep -v '^\s*#' "$root/supabase/config.toml" | grep -oE 'env\([A-Z0-9_]+\)' | sed 's/env(\(.*\))/\1/' | sort -u); do
+      [ -n "${!var:-}" ] && continue
+      case "$var" in
+        *HOOK*SECRETS) val="v1,whsec_$(openssl rand -base64 32)" ;;
+        *CAPTCHA_SECRET) val="1x0000000000000000000000000000000AA" ;;   # Cloudflare-Turnstile-Testschlüssel: besteht immer
+        *) val="factory-platzhalter" ;;
+      esac
+      printf '%s=%s\n' "$var" "$val" >> "$envfile"
+    done
+    chmod 600 "$envfile"
+  fi
+  set -a; . "$envfile"; set +a
+  # Auch spätere Aufrufe (z. B. `supabase status` aus einem Test) brauchen die Werte: die CLI liest supabase/.env.
+  # Nur anlegen, wenn die Datei fehlt und git-ignoriert ist, damit nie etwas davon committet wird.
+  if [ ! -e "$root/supabase/.env" ] && git -C "$root" check-ignore -q supabase/.env; then
+    cp "$envfile" "$root/supabase/.env"
+  fi
+  if [ -s "$envfile" ]; then say "Testwerte für $(cut -d= -f1 "$envfile" | paste -sd' ') aus $envfile (nur dieser Lauf)."; fi
+}
+
 start() {
   if [ "${FACTORY_DB:-}" != "1" ]; then
     say "Der Datenbank-Modus ist auf diesem Factory-Server nicht eingerichtet (config.json → db)."; return 3
@@ -48,6 +75,7 @@ start() {
   fi
   sudo -n /usr/local/sbin/factory-dockerd || { say "Docker im Job ließ sich nicht starten."; return 5; }
   cd "$root" || return 1
+  test_env "$root"
   say "Starte Supabase (ohne: $EXCLUDE) …"
   supabase start -x "$EXCLUDE" || { say "supabase start fehlgeschlagen."; return 6; }
 }

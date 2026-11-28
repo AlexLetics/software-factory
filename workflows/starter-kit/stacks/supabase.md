@@ -18,7 +18,9 @@ Gilt, wenn `docs/stack.md` unter „Stack-Packs" `supabase` nennt.
   ohne Produktionsdaten und ohne echte Schlüssel. Auth-Hooks, Zeilenrechte gegen `anon`/`authenticated` und die
   Löschkaskade von `auth.users` sind damit prüfbar und **müssen geprüft werden**, wenn die Änderung sie berührt.
 - Ablauf: `factory-db start` → Tests, die das lokale Supabase brauchen → `factory-db stop`. Oder in einem Schritt:
-  `factory-db run -- <befehl>`. Beim Start wartet der Job, bis die anderen Factory-Läufe fertig sind
+  `factory-db run -- <befehl>`. Fehlende `env(...)`-Werte aus `config.toml` (Hook-Secrets, Captcha …) setzt
+  `factory-db` als Wegwerf-Testwerte und legt sie in `/work/db.env` ab, falls ein Test denselben Wert braucht.
+  Beim Start wartet der Job, bis die anderen Factory-Läufe fertig sind
   (Datenbank-Modus: immer nur ein Job mit Datenbank, mit mehr Speicher). Die Wartezeit zählt nicht gegen das
   Zeitlimit. Den Modus **so kurz wie möglich halten** und immer mit `factory-db stop` freigeben.
 - In `.factory/setup.json` gehören die Datenbanktests als **eigener Check** mit `factory-db run -- …`
