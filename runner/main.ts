@@ -667,6 +667,14 @@ export const dbWaitMinutes = (name: string, now = Date.now()) => {
   return s ? ((s.granted ?? now) - s.since) / 60000 : 0;
 };
 
+/**
+ * Gilt der gemerkte Stand eines Jobs nicht mehr? Entweder ist die Anfrage weg, oder der Job hat zwischen zwei
+ * Durchläufen freigegeben und gleich neu angefragt: dann liegt db.request wieder da, db.granted aber fehlt.
+ * Reine Entscheidung, für Tests exportiert.
+ */
+export const dbReleased = (wants: boolean, grantFile: boolean, seen?: { granted?: number }) =>
+  !!seen && (!wants || (!!seen.granted && !grantFile));
+
 /** Nächster Inhaber des Datenbank-Modus, oder null. Reine Entscheidung, für Tests exportiert. */
 export function dbNext(running: string[], wanting: { name: string; since: number; granted?: number }[], improving: boolean): string | null {
   if (wanting.length === 0 || wanting.some((w) => w.granted)) return null;
@@ -684,16 +692,14 @@ async function syncDb(cfg: Config, running: Container[], improving: boolean): Pr
     const dir = jobDir(cfg, c.repo, c.issue);
     const wants = readJobFile(join(dir, "db.request"), 1000) !== null;
     const s = dbSeen.get(c.name);
-    if (!wants) {
-      if (s) {
-        dbSeen.delete(c.name);
-        rmSync(join(dir, "db.granted"), { force: true });
-        if (s.granted) await docker(["update", "--memory", cfg.containerMemory, "--memory-swap", cfg.containerMemory, c.name]).catch(() => {});
-        log("db:released", { repo: c.repo, issue: c.issue });
-      }
-      continue;
+    if (dbReleased(wants, readJobFile(join(dir, "db.granted"), 1000) !== null, s)) {
+      dbSeen.delete(c.name);
+      rmSync(join(dir, "db.granted"), { force: true });
+      if (s!.granted) await docker(["update", "--memory", cfg.containerMemory, "--memory-swap", cfg.containerMemory, c.name]).catch(() => {});
+      log("db:released", { repo: c.repo, issue: c.issue });
     }
-    if (!s) { dbSeen.set(c.name, { since: Date.now() }); log("db:requested", { repo: c.repo, issue: c.issue }); }
+    if (!wants) continue;
+    if (!dbSeen.has(c.name)) { dbSeen.set(c.name, { since: Date.now() }); log("db:requested", { repo: c.repo, issue: c.issue }); }
     wanting.push({ name: c.name, ...dbSeen.get(c.name)! });
   }
   const next = dbNext(running.map((c) => c.name), wanting, improving);
