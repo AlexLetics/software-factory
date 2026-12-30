@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, readJobFile, redact,
-  reworksSinceApproval, setFactoryLogin, writeJobFile, dbNext, type Config,
+  reworksSinceApproval, setFactoryLogin, writeJobFile, dbNext, dbReleased, type Config,
 } from "./main.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-test-"));
@@ -239,6 +239,14 @@ test("dbNext erteilt erst, wenn kein anderer Lauf mehr arbeitet", () => {
 
 test("dbNext: wartende Anfrager blockieren sich nicht gegenseitig, der älteste kommt zuerst", () => {
   assert.equal(dbNext(["a", "b"], [{ name: "b", since: 2 }, { name: "a", since: 1 }], false), "a");
+});
+
+test("dbReleased: Freigabe und neue Anfrage zwischen zwei Durchläufen wird erkannt", () => {
+  assert.equal(dbReleased(true, false, { granted: 5 }), true);   // neu angefragt, alte Zusage weg
+  assert.equal(dbReleased(true, true, { granted: 5 }), false);   // Job arbeitet noch mit der Datenbank
+  assert.equal(dbReleased(true, false, {}), false);              // wartet noch auf die erste Zusage
+  assert.equal(dbReleased(false, false, { granted: 5 }), true);  // normale Freigabe
+  assert.equal(dbReleased(true, false, undefined), false);       // neue Anfrage
 });
 
 test("dbNext: nie zwei Inhaber gleichzeitig", () => {
